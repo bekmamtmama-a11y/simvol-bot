@@ -3,6 +3,8 @@ import sys
 import os
 import io
 import html
+import re
+from pathlib import Path
 
 
 def ensure_pkg(import_name, pip_name=None):
@@ -20,21 +22,31 @@ ensure_pkg("PIL", "Pillow")
 ensure_pkg("flask", "Flask")
 
 import pyfiglet
-from PIL import Image, ImageOps, ImageEnhance
+from PIL import Image, ImageOps, ImageEnhance, ImageDraw, ImageFont
 from telebot import TeleBot, types
 from flask import Flask, request
 
 # ================= НАСТРОЙКИ =================
-BOT_TOKEN = os.getenv("BOT_TOKEN", "9199516901:AAFUHSSYNtG86tE_ltMgQPkcF-Ux2oWSCc8")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 AUTHOR = os.getenv("AUTHOR", "@prosto_loki")
 
 DEFAULT_FONT = "cricket"
-DEFAULT_WIDTH = 65
-RAMP = "@%#*+=-:. "
+DEFAULT_WIDTH = 80
+MIN_WIDTH = 20
+MAX_WIDTH = 160
+
 POPULAR_FONTS = [
     "cricket", "slant", "standard", "big", "digital",
     "block", "bubble", "doom", "starwars", "shadow"
 ]
+
+RAMPS = {
+    "classic": "@%#*+=-:. ",
+    "blocks":  "█▓▒░ ",
+    "dots":    "@#S%?*+;:,. ",
+    "mini":    "#. ",
+}
+DEFAULT_RAMP = "classic"
 # ============================================
 
 app = Flask(__name__)
@@ -44,6 +56,22 @@ ALL_FONTS = sorted(pyfiglet.FigletFont.getFonts())
 user_font = {}
 user_width = {}
 user_invert = {}
+user_ramp = {}
+
+# Шрифты для рендера кириллицы/эмодзи через Pillow
+FONT_PATHS = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+]
+
+
+def find_ttf():
+    for p in FONT_PATHS:
+        if Path(p).exists():
+            return p
+    return None
 
 
 def get_width(uid):
@@ -54,80 +82,183 @@ def get_invert(uid):
     return user_invert.get(uid, False)
 
 
+def get_ramp(uid):
+    return user_ramp.get(uid, DEFAULT_RAMP)
+
+
 def send_pre(chat_id, art):
     if len(art) > 3900:
-        art = art[:3900] + "\n...обрезано (уменьши /width)"
+        art = art[:3900] + "\n...обрезано"
     bot.send_message(chat_id, f"<pre>{html.escape(art)}</pre>", parse_mode="HTML")
 
 
+def has_non_ascii(text):
+    return any(ord(ch) > 127 for ch in text)
+
+
+# ---------------- ТЕКСТ -> ASCII ----------------
 def render_text_art(chat_id, text, uid):
-    font = user_font.get(uid, DEFAULT_FONT)
-    try:
-        art = pyfiglet.Figlet(font=font, width=110).renderText(text).rstrip()
-    except Exception as e:
-        bot.send_message(chat_id, f"Ошибка шрифта: {e}")
+    # Если только ASCII — pyfiglet
+    if not has_non_ascii(text):
+        font = user_font.get(uid, DEFAULT_FONT)
+        try:
+            art = pyfiglet.Figlet(font=font, width=110).renderText(text).rstrip()
+        except Exception as e:
+            bot.send_message(chat_id, f"Ошибка шрифта: {e}")
+            return
+        if art.strip():
+            send_pre(chat_id, art)
+            return
+
+    # Кириллица, эмодзи и т.д. — рисуем картинку и переводим в ASCII
+    ttf = find_ttf()
+    if not ttf:
+        bot.send_message(
+            chat_id,
+            "Не могу отрисовать русский текст/эмодзи: нет подходящего шрифта на сервере."
+        )
         return
-    send_pre(chat_id, art)
+
+    try:
+        font_size = 72
+        font = ImageFont.truetype(ttf, font_size)
+        # считаем размер текста
+        dummy = Image.new("L", (10, 10))
+        d = ImageDraw.Draw(dummy)
+        bbox = d.textbbox((0, 0), text, font=font)
+        tw = max(1, bbox[2] - bbox[0])
+        th = max(1, bbox[3] - bbox[1])
+        pad = 20
+        img = Image.new("L", (tw + pad * 2, th + pad * 2), 255)
+        d = ImageDraw.Draw(img)
+        d.text((pad, pad), text, font=font, fill=0)
+
+        art = image_to_ascii(img, get_width(uid), get_invert(uid), get_ramp(uid))
+        send_pre(chat_id, art)
+    except Exception as e:
+        bot.send_message(chat_id, f"Не смог отрисовать текст: {e}")
 
 
-def image_to_ascii(img, width, invert):
+# ---------------- ФОТО -> ASCII ----------------
+def image_to_ascii(img, width, invert, ramp_key):
+    ramp = RAMPS.get(ramp_key, RAMPS[DEFAULT_RAMP])
+
     img = ImageOps.exif_transpose(img).convert("L")
-    w = max(10, min(width, 120))
+    img = ImageOps.autocontrast(img)
+
+    w = max(MIN_WIDTH, min(width, MAX_WIDTH))
     ow, oh = img.size
     h = max(5, int(w * oh / ow * 0.5))
-    img = img.resize((w, h))
-    img = ImageEnhance.Contrast(img).enhance(1.4)
-    ramp = RAMP[::-1] if invert else RAMP
+
+    img = img.resize((w, h), Image.LANCZOS)
+    img = ImageEnhance.Contrast(img).enhance(1.6)
+
+    if invert:
+        ramp = ramp[::-1]
+
     n = len(ramp) - 1
     data = img.tobytes()
-    return "\n".join(
-        "".join(ramp[p * n // 255] for p in data[y * w:(y + 1) * w])
-        for y in range(h)
-    )
+
+    lines = []
+    for y in range(h):
+        row = data[y * w:(y + 1) * w]
+        lines.append("".join(ramp[p * n // 255] for p in row))
+    return "\n".join(lines)
 
 
 # ---------- /start ----------
 @bot.message_handler(commands=["start", "help"])
 def cmd_start(m):
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    markup.add(
+        types.InlineKeyboardButton("🎨 Шрифты", callback_data="menu:fonts"),
+        types.InlineKeyboardButton("📐 Ширина", callback_data="menu:width"),
+        types.InlineKeyboardButton("🔁 Инверсия", callback_data="menu:invert"),
+        types.InlineKeyboardButton("✳️ Символы", callback_data="menu:ramp"),
+    )
+
     bot.send_message(
         m.chat.id,
         "<b>ASCII Art Bot</b>\n\n"
-        "• Текст → ASCII-буквы\n"
+        "• Текст (латиница, кириллица, смайлы) → ASCII-арт\n"
         "• Фото → ASCII-рисунок\n\n"
         "<b>Команды:</b>\n"
-        "/font — выбрать шрифт кнопками\n"
-        "/fonts — список шрифтов\n"
-        "/art &lt;текст&gt; — сделать арт\n"
-        "/width &lt;10–120&gt; — ширина рисунка\n"
-        "/invert — перевернуть яркость\n\n"
+        "/art &lt;текст&gt; — сделать арт из текста\n"
+        "/font — выбрать шрифт для латиницы\n"
+        "/preview &lt;шрифт&gt; — пример шрифта\n"
+        "/width &lt;число&gt; — ширина рисунка\n"
+        "/invert — перевернуть яркость для фото\n"
+        "/ramp — набор символов для фото\n\n"
         f"Бот создан {AUTHOR}",
         parse_mode="HTML",
-        disable_web_page_preview=True
+        disable_web_page_preview=True,
+        reply_markup=markup
     )
 
 
+# ---------- меню ----------
+@bot.callback_query_handler(func=lambda c: c.data.startswith("menu:"))
+def cb_menu(call):
+    what = call.data.split(":", 1)[1]
+    if what == "fonts":
+        show_fonts(call.message.chat.id, call.from_user.id)
+    elif what == "width":
+        show_width_info(call.message.chat.id, call.from_user.id)
+    elif what == "invert":
+        toggle_invert(call.message.chat.id, call.from_user.id)
+    elif what == "ramp":
+        show_ramps(call.message.chat.id, call.from_user.id)
+    elif what == "main":
+        cmd_start(call.message)
+    bot.answer_callback_query(call.id)
+
+
 # ---------- шрифты ----------
+def show_fonts(chat_id, uid):
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    current = user_font.get(uid)
+    buttons = []
+    for f in POPULAR_FONTS:
+        label = f"✅ {f}" if current == f else f
+        buttons.append(types.InlineKeyboardButton(label, callback_data=f"font:{f}"))
+    buttons.append(types.InlineKeyboardButton("⬅️ Назад", callback_data="menu:main"))
+    markup.add(*buttons)
+    bot.send_message(
+        chat_id,
+        "Выбери шрифт для латиницы.\n"
+        "Пример шрифта: /preview slant",
+        reply_markup=markup
+    )
+
+
 @bot.message_handler(commands=["font"])
 def cmd_font(m):
     args = m.text.split(maxsplit=1)
     if len(args) == 1:
-        markup = types.InlineKeyboardMarkup(row_width=2)
-        markup.add(*[
-            types.InlineKeyboardButton(
-                f"✅ {f}" if user_font.get(m.from_user.id) == f else f,
-                callback_data=f"font:{f}"
-            ) for f in POPULAR_FONTS
-        ])
-        bot.send_message(m.chat.id, "Выбери шрифт:", reply_markup=markup)
+        show_fonts(m.chat.id, m.from_user.id)
         return
 
-    f = args[1].strip()
+    f = args[1].strip().lower()
     if f not in ALL_FONTS:
-        bot.send_message(m.chat.id, "Такого шрифта нет. Глянь /fonts")
+        bot.send_message(m.chat.id, "Такого шрифта нет. Выбери из /font.")
         return
 
     user_font[m.from_user.id] = f
-    bot.send_message(m.chat.id, f"Шрифт: <code>{f}</code>", parse_mode="HTML")
+    bot.send_message(m.chat.id, f"Шрифт установлен: <code>{f}</code>", parse_mode="HTML")
+
+
+@bot.message_handler(commands=["preview"])
+def cmd_preview(m):
+    args = m.text.split(maxsplit=1)
+    if len(args) < 2:
+        bot.send_message(m.chat.id, "Пример: /preview slant")
+        return
+    f = args[1].strip().lower()
+    if f not in ALL_FONTS:
+        bot.send_message(m.chat.id, "Такого шрифта нет.")
+        return
+    art = pyfiglet.Figlet(font=f, width=110).renderText("Hello 123").rstrip()
+    send_pre(m.chat.id, art)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("font:"))
@@ -138,70 +269,140 @@ def cb_font(call):
         return
     user_font[call.from_user.id] = f
     bot.answer_callback_query(call.id, f"Шрифт: {f}")
+    try:
+        bot.edit_message_text(
+            f"Шрифт выбран: <code>{f}</code>",
+            call.message.chat.id,
+            call.message.message_id,
+            parse_mode="HTML"
+        )
+    except Exception:
+        pass
 
 
-@bot.message_handler(commands=["fonts"])
-def cmd_fonts(m):
-    bot.send_message(m.chat.id, ", ".join(ALL_FONTS)[:4000])
+# ---------- ширина ----------
+def show_width_info(chat_id, uid):
+    w = get_width(uid)
+    bot.send_message(
+        chat_id,
+        f"Ширина рисунка: <b>{w}</b>\n"
+        f"Минимум: {MIN_WIDTH}, максимум: {MAX_WIDTH}\n"
+        f"Чтобы изменить: /width <число>\n"
+        f"Пример: /width 90",
+        parse_mode="HTML"
+    )
 
 
-# ---------- ширина / инверсия / арт ----------
 @bot.message_handler(commands=["width"])
 def cmd_width(m):
+    uid = m.from_user.id
     args = m.text.split(maxsplit=1)
-    if len(args) < 2 or not args[1].strip().isdigit():
-        bot.send_message(m.chat.id, f"Ширина: {get_width(m.from_user.id)}")
+    if len(args) < 2:
+        show_width_info(m.chat.id, uid)
         return
-    w = max(10, min(int(args[1]), 120))
-    user_width[m.from_user.id] = w
-    bot.send_message(m.chat.id, f"Ширина: {w}")
+
+    arg = args[1].strip()
+    if not arg.isdigit():
+        bot.send_message(m.chat.id, "Нужно число. Пример: /width 90")
+        return
+
+    w = int(arg)
+    if w < MIN_WIDTH:
+        bot.send_message(m.chat.id, f"Минимальная ширина: {MIN_WIDTH}")
+        return
+    if w > MAX_WIDTH:
+        bot.send_message(m.chat.id, f"Максимальная ширина: {MAX_WIDTH}")
+        return
+
+    user_width[uid] = w
+    bot.send_message(m.chat.id, f"Ширина установлена: <b>{w}</b>", parse_mode="HTML")
+
+
+# ---------- инверсия ----------
+def toggle_invert(chat_id, uid):
+    was = get_invert(uid)
+    new_val = not was
+    user_invert[uid] = new_val
+    bot.send_message(
+        chat_id,
+        f"Инверсия: <b>{'ВКЛ' if new_val else 'ВЫКЛ'}</b>\n"
+        f"Было: {'ВКЛ' if was else 'ВЫКЛ'} → стало: {'ВКЛ' if new_val else 'ВЫКЛ'}\n\n"
+        "Что это: для фото тёмные участки становятся светлыми, а светлые — тёмными.\n"
+        "Полезно, если рисунок «вывернут» или фон мешает.",
+        parse_mode="HTML"
+    )
 
 
 @bot.message_handler(commands=["invert"])
 def cmd_invert(m):
-    uid = m.from_user.id
-    user_invert[uid] = not get_invert(uid)
-    bot.send_message(m.chat.id, f"Инверсия: {'ВКЛ' if user_invert[uid] else 'ВЫКЛ'}")
+    toggle_invert(m.chat.id, m.from_user.id)
 
 
+# ---------- набор символов ----------
+def show_ramps(chat_id, uid):
+    markup = types.InlineKeyboardMarkup(row_width=2)
+    current = get_ramp(uid)
+    buttons = []
+    for k in RAMPS:
+        label = f"✅ {k}" if current == k else k
+        buttons.append(types.InlineKeyboardButton(label, callback_data=f"ramp:{k}"))
+    buttons.append(types.InlineKeyboardButton("⬅️ Назад", callback_data="menu:main"))
+    markup.add(*buttons)
+    bot.send_message(chat_id, "Набор символов для картинок:", reply_markup=markup)
+
+
+@bot.message_handler(commands=["ramp"])
+def cmd_ramp(m):
+    show_ramps(m.chat.id, m.from_user.id)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("ramp:"))
+def cb_ramp(call):
+    k = call.data.split(":", 1)[1]
+    if k not in RAMPS:
+        bot.answer_callback_query(call.id, "Ошибка")
+        return
+    user_ramp[call.from_user.id] = k
+    bot.answer_callback_query(call.id, f"Набор: {k}")
+
+
+# ---------- /art ----------
 @bot.message_handler(commands=["art"])
 def cmd_art(m):
     args = m.text.split(maxsplit=1)
     if len(args) < 2:
-        bot.send_message(m.chat.id, "Пример: /art dj")
+        bot.send_message(m.chat.id, 'Введите /art "текст"\nНапример: /art привет')
         return
     render_text_art(m.chat.id, args[1], m.from_user.id)
 
 
 # ---------- фото ----------
+def handle_image_bytes(chat_id, uid, raw):
+    try:
+        img = Image.open(io.BytesIO(raw))
+    except Exception as e:
+        bot.send_message(chat_id, f"Не смог открыть картинку: {e}")
+        return
+    art = image_to_ascii(img, get_width(uid), get_invert(uid), get_ramp(uid))
+    send_pre(chat_id, art)
+
+
 @bot.message_handler(content_types=["photo"])
 def photo_handler(m):
     fi = bot.get_file(m.photo[-1].file_id)
-    data = bot.download_file(fi.file_path)
-    try:
-        img = Image.open(io.BytesIO(data))
-    except Exception as e:
-        bot.send_message(m.chat.id, f"Не открыл: {e}")
-        return
-    send_pre(m.chat.id, image_to_ascii(img, get_width(m.from_user.id), get_invert(m.from_user.id)))
+    handle_image_bytes(m.chat.id, m.from_user.id, bot.download_file(fi.file_path))
 
 
 @bot.message_handler(content_types=["document"])
 def doc_handler(m):
     if m.document and (m.document.mime_type or "").startswith("image/"):
         fi = bot.get_file(m.document.file_id)
-        data = bot.download_file(fi.file_path)
-        try:
-            img = Image.open(io.BytesIO(data))
-        except Exception as e:
-            bot.send_message(m.chat.id, f"Не открыл: {e}")
-            return
-        send_pre(m.chat.id, image_to_ascii(img, get_width(m.from_user.id), get_invert(m.from_user.id)))
+        handle_image_bytes(m.chat.id, m.from_user.id, bot.download_file(fi.file_path))
     else:
-        bot.send_message(m.chat.id, "Кинь картинку фото или файлом-изображением.")
+        bot.send_message(m.chat.id, "Кинь картинку как фото или файлом-изображением.")
 
 
-# ---------- текст ----------
+# ---------- любой текст ----------
 @bot.message_handler(func=lambda m: bool(m.text))
 def on_text(m):
     render_text_art(m.chat.id, m.text, m.from_user.id)

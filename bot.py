@@ -1,32 +1,14 @@
-import subprocess
-import sys
 import os
 import io
 import html
-import re
 import urllib.request
-
-
-def ensure_pkg(import_name, pip_name=None):
-    try:
-        __import__(import_name)
-    except ImportError:
-        pip_name = pip_name or import_name
-        print(f"Устанавливаю {pip_name}...")
-        subprocess.check_call([sys.executable, "-m", "pip", "install", pip_name])
-
-
-ensure_pkg("telebot", "pyTelegramBotAPI")
-ensure_pkg("pyfiglet", "pyfiglet")
-ensure_pkg("PIL", "Pillow")
-ensure_pkg("flask", "Flask")
 
 import pyfiglet
 from PIL import Image, ImageOps, ImageEnhance, ImageDraw, ImageFont
 from telebot import TeleBot, types
 from flask import Flask, request
 
-# ================= НАСТРОЙКИ =================
+
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 AUTHOR = os.getenv("AUTHOR", "@prosto_loki")
 
@@ -40,7 +22,6 @@ POPULAR_FONTS = [
     "cricket", "slant", "standard", "big", "digital",
     "block", "bubble", "doom", "starwars", "shadow"
 ]
-# ============================================
 
 app = Flask(__name__)
 bot = TeleBot(BOT_TOKEN, threaded=False)
@@ -72,7 +53,6 @@ def send_pre(chat_id, art):
     bot.send_message(chat_id, f"<pre>{html.escape(art)}</pre>", parse_mode="HTML")
 
 
-# ================= ТЕКСТ =================
 CYR_MAP = {
     'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'e',
     'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
@@ -149,10 +129,9 @@ def render_text_via_image(chat_id, text, uid):
             w = int(d.textlength(ch, font=f))
         except Exception:
             w = size
-        h = size
-        chars.append((ch, f, w, h))
+        chars.append((ch, f, w, size))
         total_w += max(w, 1)
-        max_h = max(max_h, h)
+        max_h = max(max_h, size)
 
     if not chars or total_w <= 0:
         bot.send_message(chat_id, "Не смог отрисовать этот текст.")
@@ -175,8 +154,6 @@ def render_text_art(chat_id, text, uid):
         return
 
     latin = transliterate(text)
-
-    # Если остались эмодзи/символы — рисуем картинкой
     if has_non_ascii(latin):
         render_text_via_image(chat_id, text, uid)
         return
@@ -194,7 +171,6 @@ def render_text_art(chat_id, text, uid):
     send_pre(chat_id, art)
 
 
-# ================= ФОТО =================
 def image_to_ascii(img, width, invert):
     img = ImageOps.exif_transpose(img).convert("L")
     w = max(MIN_WIDTH, min(width, MAX_WIDTH))
@@ -222,7 +198,6 @@ def handle_image_bytes(chat_id, uid, raw):
         bot.send_message(chat_id, f"Не смог открыть картинку: {e}")
 
 
-# ================= ЭКРАНЫ =================
 def start_text():
     return (
         "🎨 <b>Simvol Robot</b>\n\n"
@@ -379,13 +354,35 @@ def edit_or_send(call, text, kb=None):
         pass
 
 
-# ================= КОМАНДЫ =================
+def setup_commands():
+    try:
+        bot.set_my_commands([
+            types.BotCommand("start", "Главное меню"),
+            types.BotCommand("art", "Арт из текста"),
+            types.BotCommand("font", "Выбрать шрифт"),
+            types.BotCommand("width", "Ширина рисунка"),
+            types.BotCommand("invert", "Инверсия для фото"),
+            types.BotCommand("reset", "Сброс настроек"),
+            types.BotCommand("help", "Помощь"),
+        ])
+    except Exception as e:
+        print("commands error:", e)
+
+
 @bot.message_handler(commands=["start"])
 def cmd_start(m):
-    bot.send_message(
+    msg = bot.send_message(
         m.chat.id, start_text(), parse_mode="HTML",
         reply_markup=start_kb(), disable_web_page_preview=True
     )
+    try:
+        bot.pin_chat_message(m.chat.id, msg.message_id, disable_notification=True)
+    except Exception:
+        pass
+    try:
+        bot.set_chat_menu_button(chat_id=m.chat.id, menu_button=types.MenuButtonCommands())
+    except Exception:
+        pass
 
 
 @bot.message_handler(commands=["help"])
@@ -462,7 +459,6 @@ def cmd_art(m):
     render_text_art(m.chat.id, args[1], m.from_user.id)
 
 
-# ================= CALLBACKS =================
 @bot.callback_query_handler(func=lambda c: c.data.startswith("menu:"))
 def cb_menu(call):
     what = call.data.split(":", 1)[1]
@@ -498,10 +494,7 @@ def cb_width(call):
     kind, val = call.data.split(":", 1)
     val = int(val)
     cur = get_width(uid)
-    if kind == "wadd":
-        new_w = cur + val
-    else:
-        new_w = val
+    new_w = cur + val if kind == "wadd" else val
     new_w = max(MIN_WIDTH, min(new_w, MAX_WIDTH))
     user_width[uid] = new_w
     edit_or_send(call, width_screen_text(uid), width_kb())
@@ -526,7 +519,6 @@ def cb_reset(call):
     bot.answer_callback_query(call.id)
 
 
-# ================= ФОТО / СТИКЕРЫ =================
 @bot.message_handler(content_types=["photo"])
 def photo_handler(m):
     fi = bot.get_file(m.photo[-1].file_id)
@@ -557,13 +549,11 @@ def sticker_handler(m):
     handle_image_bytes(m.chat.id, m.from_user.id, bot.download_file(fi.file_path))
 
 
-# ================= ЛЮБОЙ ТЕКСТ =================
 @bot.message_handler(func=lambda m: bool(m.text) and not m.text.startswith("/"))
 def on_text(m):
     render_text_art(m.chat.id, m.text, m.from_user.id)
 
 
-# ================= FLASK / WEBHOOK =================
 @app.route("/", methods=["GET"])
 def home():
     return "Simvol Robot is alive"
@@ -591,6 +581,7 @@ def set_webhook():
 
 
 if __name__ == "__main__":
+    setup_commands()
     set_webhook()
     port = int(os.getenv("PORT", 10000))
     app.run(host="0.0.0.0", port=port)

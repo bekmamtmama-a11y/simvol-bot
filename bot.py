@@ -12,14 +12,22 @@ from flask import Flask, request
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 AUTHOR = os.getenv("AUTHOR", "@prosto_loki")
 
-DEFAULT_FONT = "cricket"
+DEFAULT_FONT = "slant"
 DEFAULT_WIDTH = 65
 MIN_WIDTH = 20
 MAX_WIDTH = 160
-RAMP = "@%#*+=-:. "
+DEFAULT_RAMP = "classic"
+
+RAMPS = {
+    "classic": "@%#*+=-:. ",
+    "blocks": "█▉▊▋▌▍▎▏",
+    "dots": "@#S%?*+;:,. ",
+    "solid": "█▓▒░",
+    "mini": "#. ",
+}
 
 POPULAR_FONTS = [
-    "cricket", "slant", "standard", "big", "digital",
+    "slant", "cricket", "standard", "big", "digital",
     "block", "bubble", "doom", "starwars", "shadow"
 ]
 
@@ -30,6 +38,7 @@ ALL_FONTS = sorted(pyfiglet.FigletFont.getFonts())
 user_font = {}
 user_width = {}
 user_invert = {}
+user_ramp = {}
 
 BASE_FONT_CACHE = None
 EMOJI_FONT_CACHE = None
@@ -45,6 +54,10 @@ def get_invert(uid):
 
 def get_font(uid):
     return user_font.get(uid, DEFAULT_FONT)
+
+
+def get_ramp(uid):
+    return user_ramp.get(uid, DEFAULT_RAMP)
 
 
 def send_pre(chat_id, art):
@@ -145,7 +158,7 @@ def render_text_via_image(chat_id, text, uid):
         draw.text((x, pad), ch, font=f, fill=0)
         x += max(w, 1)
 
-    art = image_to_ascii(img, get_width(uid), get_invert(uid))
+    art = image_to_ascii(img, get_width(uid), get_invert(uid), get_ramp(uid))
     send_pre(chat_id, art)
 
 
@@ -171,14 +184,16 @@ def render_text_art(chat_id, text, uid):
     send_pre(chat_id, art)
 
 
-def image_to_ascii(img, width, invert):
+def image_to_ascii(img, width, invert, ramp_key):
+    ramp = RAMPS.get(ramp_key, RAMPS[DEFAULT_RAMP])
     img = ImageOps.exif_transpose(img).convert("L")
     w = max(MIN_WIDTH, min(width, MAX_WIDTH))
     ow, oh = img.size
     h = max(5, int(w * oh / ow * 0.5))
     img = img.resize((w, h), Image.LANCZOS)
     img = ImageEnhance.Contrast(img).enhance(1.4)
-    ramp = RAMP[::-1] if invert else RAMP
+    if invert:
+        ramp = ramp[::-1]
     n = len(ramp) - 1
     data = img.tobytes()
     return "\n".join(
@@ -192,7 +207,7 @@ def handle_image_bytes(chat_id, uid, raw):
         img = Image.open(io.BytesIO(raw))
         if img.mode not in ("RGB", "L"):
             img = img.convert("RGBA")
-        art = image_to_ascii(img, get_width(uid), get_invert(uid))
+        art = image_to_ascii(img, get_width(uid), get_invert(uid), get_ramp(uid))
         send_pre(chat_id, art)
     except Exception as e:
         bot.send_message(chat_id, f"Не смог открыть картинку: {e}")
@@ -206,6 +221,7 @@ def start_text():
         "/font — выбор шрифта\n"
         "/width — ширина рисунка\n"
         "/invert — инверсия для фото\n"
+        "/ramp — набор символов для картинок\n"
         "/reset — вернуть настройки по умолчанию\n\n"
         f"Бот создан {AUTHOR}"
     )
@@ -217,6 +233,7 @@ def start_kb():
         types.InlineKeyboardButton("🎨 Шрифт", callback_data="menu:font"),
         types.InlineKeyboardButton("📐 Ширина", callback_data="menu:width"),
         types.InlineKeyboardButton("🔄 Инверсия", callback_data="menu:invert"),
+        types.InlineKeyboardButton("✳️ Символы", callback_data="menu:ramp"),
         types.InlineKeyboardButton("♻️ Сбросить настройки", callback_data="menu:reset"),
         types.InlineKeyboardButton("ℹ️ Помощь", callback_data="menu:help"),
     )
@@ -235,6 +252,7 @@ def help_text():
         "/font — выбрать шрифт\n"
         "/width — ширина рисунка\n"
         "/invert — инверсия для фото\n"
+        "/ramp — набор символов для картинок\n"
         "/reset — вернуть настройки по умолчанию\n\n"
         "Бот создан @prosto_loki"
     )
@@ -325,10 +343,34 @@ def invert_kb():
     return kb
 
 
+def ramp_screen_text(uid):
+    current = get_ramp(uid)
+    return (
+        f"✳️ <b>Набор символов</b>\n"
+        f"Сейчас: <b>{current}</b>\n\n"
+        f"Чем темнее участок фото, тем плотнее символ.\n"
+        f"Выбери, чем рисовать картинки."
+    )
+
+
+def ramp_kb(uid):
+    current = get_ramp(uid)
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    items = list(RAMPS.keys())
+    for i in range(0, len(items), 2):
+        row = []
+        for k in items[i:i + 2]:
+            label = f"✅ {k}" if k == current else k
+            row.append(types.InlineKeyboardButton(label, callback_data=f"ramp:{k}"))
+        kb.row(*row)
+    kb.add(types.InlineKeyboardButton("⬅️ Назад", callback_data="menu:main"))
+    return kb
+
+
 def reset_screen_text():
     return (
         "♻️ <b>Вернуть настройки по умолчанию?</b>\n"
-        "Шрифт <code>cricket</code>, ширина <code>65</code>, инверсия выкл."
+        "Шрифт <code>slant</code>, ширина <code>65</code>, набор <code>classic</code>, инверсия выкл."
     )
 
 
@@ -336,7 +378,7 @@ def reset_kb():
     kb = types.InlineKeyboardMarkup()
     kb.row(
         types.InlineKeyboardButton("♻️ Да", callback_data="reset:yes"),
-        types.InlineKeyboardButton("⬅️ Отмена", callback_data="menu:main"),
+        types.InlineKeyboardButton("⬅️ Назад", callback_data="menu:main"),
     )
     return kb
 
@@ -363,6 +405,7 @@ def setup_commands():
             types.BotCommand("font", "Выбрать шрифт"),
             types.BotCommand("width", "Ширина рисунка"),
             types.BotCommand("invert", "Инверсия для фото"),
+            types.BotCommand("ramp", "Набор символов"),
             types.BotCommand("reset", "Сброс настроек"),
             types.BotCommand("help", "Помощь"),
         ])
@@ -443,6 +486,15 @@ def cmd_invert(m):
     bot.send_message(m.chat.id, invert_screen_text(uid), parse_mode="HTML")
 
 
+@bot.message_handler(commands=["ramp"])
+def cmd_ramp(m):
+    uid = m.from_user.id
+    bot.send_message(
+        m.chat.id, ramp_screen_text(uid),
+        parse_mode="HTML", reply_markup=ramp_kb(uid)
+    )
+
+
 @bot.message_handler(commands=["reset"])
 def cmd_reset(m):
     bot.send_message(
@@ -472,6 +524,8 @@ def cb_menu(call):
         edit_or_send(call, width_screen_text(uid), width_kb())
     elif what == "invert":
         edit_or_send(call, invert_screen_text(uid), invert_kb())
+    elif what == "ramp":
+        edit_or_send(call, ramp_screen_text(uid), ramp_kb(uid))
     elif what == "reset":
         edit_or_send(call, reset_screen_text(), reset_kb())
     elif what == "help":
@@ -510,12 +564,23 @@ def cb_invert(call):
     bot.answer_callback_query(call.id)
 
 
+@bot.callback_query_handler(func=lambda c: c.data.startswith("ramp:"))
+def cb_ramp(call):
+    k = call.data.split(":", 1)[1]
+    uid = call.from_user.id
+    if k in RAMPS:
+        user_ramp[uid] = k
+        edit_or_send(call, ramp_screen_text(uid), ramp_kb(uid))
+    bot.answer_callback_query(call.id)
+
+
 @bot.callback_query_handler(func=lambda c: c.data == "reset:yes")
 def cb_reset(call):
     uid = call.from_user.id
     user_font.pop(uid, None)
     user_width.pop(uid, None)
     user_invert.pop(uid, None)
+    user_ramp.pop(uid, None)
     edit_or_send(call, "♻️ Настройки сброшены.\n\n" + start_text(), start_kb())
     bot.answer_callback_query(call.id)
 

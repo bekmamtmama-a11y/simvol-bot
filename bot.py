@@ -14,11 +14,11 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_LITE = [m.strip() for m in os.getenv(
     "GEMINI_MODELS_LITE",
-    "gemini-2.0-flash,gemini-2.0-flash-lite"
+    "gemini-3.8-flash"
 ).split(",") if m.strip()]
 GEMINI_STRONG = [m.strip() for m in os.getenv(
     "GEMINI_MODELS_STRONG",
-    "gemini-2.0-flash"
+    "gemini-3.8-flash"
 ).split(",") if m.strip()]
 
 POLLINATIONS_KEY = os.getenv("POLLINATIONS_API_KEY", "")
@@ -54,6 +54,8 @@ DEEPSEEK2_LITE = [m.strip() for m in os.getenv(
 DEEPSEEK2_STRONG = [m.strip() for m in os.getenv(
     "DEEPSEEK2_MODELS_STRONG", "orcarouter/auto"
 ).split(",") if m.strip()]
+
+PROVIDER_PREFER = [m.strip().lower() for m in os.getenv("PROVIDER_PREFER", "").split(",") if m.strip()]
 
 REDIS_URL = os.getenv("REDIS_URL", "")
 AUTHOR = "@prosto_loki"
@@ -332,6 +334,11 @@ def build_providers():
             "strong": GITHUB_STRONG,
             "headers": {"Accept": "application/vnd.github+json"},
         })
+
+    if PROVIDER_PREFER:
+        providers.sort(
+            key=lambda p: PROVIDER_PREFER.index(p["name"]) if p["name"] in PROVIDER_PREFER else len(PROVIDER_PREFER)
+        )
 
     return providers
 

@@ -1,4 +1,4 @@
 pyTelegramBotAPI
-pyfiglet
-Pillow
 Flask
+requests
+redis

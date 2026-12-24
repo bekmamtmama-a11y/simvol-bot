@@ -1,5 +1,6 @@
 import os
 import re
+import html
 import json
 import requests
 import redis
@@ -10,24 +11,41 @@ from flask import Flask, request
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
-GEMINI_LITE = os.getenv("GEMINI_MODEL_LITE", "gemini-2.0-flash-lite")
-GEMINI_STRONG = os.getenv("GEMINI_MODEL_STRONG", "gemini-2.0-flash")
+GEMINI_LITE = [m.strip() for m in os.getenv(
+    "GEMINI_MODELS_LITE",
+    "gemini-2.5-flash-lite,gemini-2.0-flash-lite,gemini-2.0-flash"
+).split(",") if m.strip()]
+GEMINI_STRONG = [m.strip() for m in os.getenv(
+    "GEMINI_MODELS_STRONG",
+    "gemini-2.5-flash,gemini-2.5-pro,gemini-2.0-flash"
+).split(",") if m.strip()]
 
 POLLINATIONS_KEY = os.getenv("POLLINATIONS_API_KEY", "")
 POLLINATIONS_URL = os.getenv("POLLINATIONS_URL", "https://gen.pollinations.ai/v1/chat/completions")
-POLLINATIONS_LITE = os.getenv("POLLINATIONS_MODEL_LITE", "openai-fast")
-POLLINATIONS_STRONG = os.getenv("POLLINATIONS_MODEL_STRONG", "openai")
+POLLINATIONS_LITE = [m.strip() for m in os.getenv(
+    "POLLINATIONS_MODELS_LITE", "openai-fast"
+).split(",") if m.strip()]
+POLLINATIONS_STRONG = [m.strip() for m in os.getenv(
+    "POLLINATIONS_MODELS_STRONG", "openai"
+).split(",") if m.strip()]
 
 MISTRAL_KEY = os.getenv("MISTRAL_API_KEY", "")
-MISTRAL_LITE = os.getenv("MISTRAL_MODEL_LITE", "mistral-small-latest")
-MISTRAL_STRONG = os.getenv("MISTRAL_MODEL_STRONG", "mistral-medium-latest")
+MISTRAL_LITE = [m.strip() for m in os.getenv(
+    "MISTRAL_MODELS_LITE", "mistral-small-latest"
+).split(",") if m.strip()]
+MISTRAL_STRONG = [m.strip() for m in os.getenv(
+    "MISTRAL_MODELS_STRONG", "mistral-medium-latest"
+).split(",") if m.strip()]
 
 GITHUB_KEY = os.getenv("GITHUB_API_KEY", "")
-GITHUB_LITE = os.getenv("GITHUB_MODEL_LITE", "gpt-4o-mini")
-GITHUB_STRONG = os.getenv("GITHUB_MODEL_STRONG", "gpt-4o")
+GITHUB_LITE = [m.strip() for m in os.getenv(
+    "GITHUB_MODELS_LITE", "gpt-4o-mini"
+).split(",") if m.strip()]
+GITHUB_STRONG = [m.strip() for m in os.getenv(
+    "GITHUB_MODELS_STRONG", "gpt-4o"
+).split(",") if m.strip()]
 
 REDIS_URL = os.getenv("REDIS_URL", "")
-
 AUTHOR = "@prosto_loki"
 
 app = Flask(__name__)
@@ -43,6 +61,7 @@ r = redis.from_url(
 STATES = {}
 AWAIT = {}
 BUILD = {}
+LAST_ERROR = {}
 
 TRAITS = ["Саркастичный", "Дружелюбный", "Спокойный", "Дерзкий", "Заботливый"]
 STYLES = ["Коротко", "Средне", "Сленг", "Мат допустим", "Без мата"]
@@ -293,7 +312,7 @@ def build_providers():
     return providers
 
 
-def call_llm(messages, hard):
+def call_llm(messages, hard, uid=None):
     payload_base = {
         "messages": messages,
         "temperature": 0.95,
@@ -301,32 +320,46 @@ def call_llm(messages, hard):
     }
     providers = build_providers()
     if not providers:
+        if uid is not None:
+            LAST_ERROR[uid] = "Нет ни одного API-ключа в Environment"
         return None, "api"
 
     tiers = ("strong", "lite") if hard else ("lite", "strong")
     limit_hit = False
     other_err = False
+    last_msg = ""
 
     for tier in tiers:
         for p in providers:
-            model = p.get(tier)
-            if not model:
-                continue
-            try:
-                resp = _post_openai(p["url"], p["key"], model, payload_base, p["headers"])
-                if resp.status_code == 200:
-                    data = resp.json()
-                    content = data["choices"][0]["message"]["content"].strip()
-                    print(f"used: {p['name']}/{model} ({tier})")
-                    return content, ""
-                print(f"{p['name']} {tier} error:", resp.status_code, resp.text[:200])
-                if resp.status_code == 429 or resp.status_code >= 500:
-                    limit_hit = True
-                else:
+            models = p.get(tier) or []
+            for model in models:
+                try:
+                    resp = _post_openai(p["url"], p["key"], model, payload_base, p["headers"])
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        content = data["choices"][0]["message"]["content"].strip()
+                        print(f"used: {p['name']}/{model} ({tier})")
+                        if uid is not None:
+                            LAST_ERROR[uid] = f"OK: {p['name']}/{model} ({tier})"
+                        return content, ""
+                    body = resp.text[:300]
+                    print(f"{p['name']} {model} error:", resp.status_code, body)
+                    last_msg = f"{p['name']} {model} → HTTP {resp.status_code}: {body}"
+                    if resp.status_code in (400, 404):
+                        continue
+                    if resp.status_code == 429 or resp.status_code >= 500:
+                        limit_hit = True
+                        break
                     other_err = True
-            except Exception as e:
-                print(f"{p['name']} {tier} exception:", e)
-                other_err = True
+                    break
+                except Exception as e:
+                    print(f"{p['name']} {model} exception:", e)
+                    last_msg = f"{p['name']} {model}: {e}"
+                    other_err = True
+                    break
+
+    if uid is not None and last_msg:
+        LAST_ERROR[uid] = last_msg
 
     if limit_hit and not other_err:
         return None, "limit"
@@ -341,7 +374,7 @@ def ask_ai(uid, text):
     messages += st["history"][-20:]
     messages.append({"role": "user", "content": text})
 
-    ans, err = call_llm(messages, hard)
+    ans, err = call_llm(messages, hard, uid)
     if ans is None:
         return None, err
 
@@ -435,7 +468,8 @@ def help_text():
         "/character — задать своего персонажа \n"
         "/callme Имя — создать свое имя\n"
         "/forget — стереть память \n"
-        "/help — эта справка\n\n"
+        "/help — эта справка\n"
+        "/debug — последняя ошибка API\n\n"
         "Напиши любое сообщение— я отвечу в своём характере.\n\n"
         f"Создатель: {AUTHOR}"
     )
@@ -472,6 +506,7 @@ def setup_commands():
             types.BotCommand("callme", "Создать своё имя"),
             types.BotCommand("forget", "Стереть память"),
             types.BotCommand("help", "Справка"),
+            types.BotCommand("debug", "Последняя ошибка API"),
         ])
     except Exception as e:
         print("commands error:", e)
@@ -493,6 +528,18 @@ def cmd_start(m):
 @bot.message_handler(commands=["help"])
 def cmd_help(m):
     bot.send_message(m.chat.id, help_text())
+
+
+@bot.message_handler(commands=["debug"])
+def cmd_debug(m):
+    uid = m.from_user.id
+    err = LAST_ERROR.get(uid, "(пока пусто)")
+    bot.send_message(
+        m.chat.id,
+        "<b>Последняя ошибка API:</b>\n"
+        f"<code>{html.escape(err)}</code>",
+        parse_mode="HTML",
+    )
 
 
 @bot.message_handler(commands=["character"])
@@ -595,6 +642,7 @@ def cb_forget_yes(call):
     STATES.pop(uid, None)
     AWAIT.pop(uid, None)
     BUILD.pop(uid, None)
+    LAST_ERROR.pop(uid, None)
     bot.edit_message_text(
         "Всё, я тебя не знаю. Начнём с чистого листа.",
         call.message.chat.id,
@@ -659,7 +707,10 @@ def on_text(m):
                     "Всё, брат, лимиты на сегодня выжаты. Напиши позже, я отвечу.",
                 )
         else:
-            bot.send_message(m.chat.id, "Связь отвалилась. Попробуй через минуту.")
+            bot.send_message(
+                m.chat.id,
+                "Связь отвалилась. Попробуй через минуту. Причину можно глянуть командой /debug.",
+            )
         return
 
     if not ans:

@@ -1,413 +1,477 @@
 import os
-import io
-import html
-import urllib.request
-
-import pyfiglet
-from PIL import Image, ImageOps, ImageEnhance, ImageDraw, ImageFont
+import re
+import json
+import requests
+import redis
+from datetime import datetime, timedelta, timezone
 from telebot import TeleBot, types
 from flask import Flask, request
 
-
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
-AUTHOR = os.getenv("AUTHOR", "@prosto_loki")
 
-DEFAULT_FONT = "slant"
-DEFAULT_WIDTH = 65
-MIN_WIDTH = 20
-MAX_WIDTH = 160
-DEFAULT_RAMP = "classic"
+GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_LITE = os.getenv("GEMINI_MODEL_LITE", "gemini-2.0-flash-lite")
+GEMINI_STRONG = os.getenv("GEMINI_MODEL_STRONG", "gemini-2.0-flash")
 
-RAMPS = {
-    "classic": "@%#*+=-:. ",
-    "blocks": "█▉▊▋▌▍▎▏",
-    "dots": "@#S%?*+;:,. ",
-    "solid": "█▓▒░",
-    "mini": "#. ",
-}
+POLLINATIONS_KEY = os.getenv("POLLINATIONS_API_KEY", "")
+POLLINATIONS_URL = os.getenv("POLLINATIONS_URL", "https://gen.pollinations.ai/v1/chat/completions")
+POLLINATIONS_LITE = os.getenv("POLLINATIONS_MODEL_LITE", "openai-fast")
+POLLINATIONS_STRONG = os.getenv("POLLINATIONS_MODEL_STRONG", "openai")
 
-POPULAR_FONTS = [
-    "slant", "cricket", "standard", "big", "digital",
-    "block", "bubble", "doom", "starwars", "shadow"
-]
+MISTRAL_KEY = os.getenv("MISTRAL_API_KEY", "")
+MISTRAL_LITE = os.getenv("MISTRAL_MODEL_LITE", "mistral-small-latest")
+MISTRAL_STRONG = os.getenv("MISTRAL_MODEL_STRONG", "mistral-medium-latest")
+
+GITHUB_KEY = os.getenv("GITHUB_API_KEY", "")
+GITHUB_LITE = os.getenv("GITHUB_MODEL_LITE", "gpt-4o-mini")
+GITHUB_STRONG = os.getenv("GITHUB_MODEL_STRONG", "gpt-4o")
+
+REDIS_URL = os.getenv("REDIS_URL", "")
+
+AUTHOR = "@prosto_loki"
 
 app = Flask(__name__)
 bot = TeleBot(BOT_TOKEN, threaded=False)
-ALL_FONTS = sorted(pyfiglet.FigletFont.getFonts())
 
-user_font = {}
-user_width = {}
-user_invert = {}
-user_ramp = {}
+r = redis.from_url(
+    REDIS_URL,
+    decode_responses=True,
+    socket_connect_timeout=5,
+    socket_timeout=5,
+) if REDIS_URL else None
 
-BASE_FONT_CACHE = None
-EMOJI_FONT_CACHE = None
+STATES = {}
+AWAIT = {}
+BUILD = {}
 
+TRAITS = ["Саркастичный", "Дружелюбный", "Спокойный", "Дерзкий", "Заботливый"]
+STYLES = ["Коротко", "Средне", "Сленг", "Мат допустим", "Без мата"]
 
-def get_width(uid):
-    return user_width.get(uid, DEFAULT_WIDTH)
+RU_PROFANITY_RE = re.compile(
+    r"\b(бля(д|т|дь)?|ху[йёе][а-яё]*|пизд[а-яё]*|еб[а-яё]*|сук[а-яё]*|"
+    r"нахуй|нахер|долб[а-яё]*|мудак[а-яё]*|мудил[а-яё]*|залуп[а-яё]*)\b",
+    re.I,
+)
+APOLOGY_RE = re.compile(r"\b(прости|сорри|сорян|извин(и|яюсь|ите)|sorry|my bad|виноват)\b", re.I)
+MOOD_RE = re.compile(r"\[\[\s*mood\s*:\s*(offended|neutral)\s*\]\]", re.I)
+NOTE_RE = re.compile(r"\[\[\s*note\s*:\s*(.+?)\s*\]\]", re.I | re.S)
 
+HARD_WORDS = (
+    "реши", "решить", "вычисли", "посчитай", "объясни", "докажи", "почему", "зачем",
+    "как работает", "проанализируй", "переведи", "составь", "план", "ошибк", "traceback",
+    "python", "def ", "import ", "алгоритм", "уравнен", "задач", "сравни", "аргументируй",
+    "пример", "код", "программ", "функци", "схема", "инструкция", "пошагово",
+)
 
-def get_invert(uid):
-    return user_invert.get(uid, False)
-
-
-def get_font(uid):
-    return user_font.get(uid, DEFAULT_FONT)
-
-
-def get_ramp(uid):
-    return user_ramp.get(uid, DEFAULT_RAMP)
-
-
-def send_pre(chat_id, art):
-    if len(art) > 3900:
-        art = art[:3900] + "\n...обрезано"
-    bot.send_message(chat_id, f"<pre>{html.escape(art)}</pre>", parse_mode="HTML")
-
-
-CYR_MAP = {
-    'а': 'a', 'б': 'b', 'в': 'v', 'г': 'g', 'д': 'd', 'е': 'e', 'ё': 'e',
-    'ж': 'zh', 'з': 'z', 'и': 'i', 'й': 'y', 'к': 'k', 'л': 'l', 'м': 'm',
-    'н': 'n', 'о': 'o', 'п': 'p', 'р': 'r', 'с': 's', 'т': 't', 'у': 'u',
-    'ф': 'f', 'х': 'kh', 'ц': 'ts', 'ч': 'ch', 'ш': 'sh', 'щ': 'shch',
-    'ъ': '', 'ы': 'y', 'ь': '', 'э': 'e', 'ю': 'yu', 'я': 'ya',
-    'А': 'A', 'Б': 'B', 'В': 'V', 'Г': 'G', 'Д': 'D', 'Е': 'E', 'Ё': 'E',
-    'Ж': 'Zh', 'З': 'Z', 'И': 'I', 'Й': 'Y', 'К': 'K', 'Л': 'L', 'М': 'M',
-    'Н': 'N', 'О': 'O', 'П': 'P', 'Р': 'R', 'С': 'S', 'Т': 'T', 'У': 'U',
-    'Ф': 'F', 'Х': 'Kh', 'Ц': 'Ts', 'Ч': 'Ch', 'Ш': 'Sh', 'Щ': 'Shch',
-    'Ъ': '', 'Ы': 'Y', 'Ь': '', 'Э': 'E', 'Ю': 'Yu', 'Я': 'Ya'
-}
+MOOD_TURNS_ON_OFFEND = 4
 
 
-def transliterate(text):
-    return ''.join(CYR_MAP.get(ch, ch) for ch in text)
+def default_state():
+    return {
+        "history": [],
+        "character": {"name": "[MAHI68]", "trait": "живой собеседник", "style": "Средне"},
+        "callme": "",
+        "style": {"len": 0.0, "emoji": 0.0, "profanity": 0.0, "caps": 0.0, "samples": 0},
+        "mood": {"name": "neutral", "turns": 0},
+        "notes": [],
+    }
 
 
-def has_non_ascii(text):
-    return any(ord(ch) > 127 for ch in text)
-
-
-def find_fonts():
-    global BASE_FONT_CACHE, EMOJI_FONT_CACHE
-    if BASE_FONT_CACHE is None:
-        paths = [
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-        ]
-        BASE_FONT_CACHE = next((p for p in paths if os.path.exists(p)), "")
-    if EMOJI_FONT_CACHE is None:
-        paths = [
-            "/tmp/NotoEmoji-Regular.ttf",
-            "/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf",
-        ]
-        EMOJI_FONT_CACHE = next((p for p in paths if os.path.exists(p)), "")
-        if not EMOJI_FONT_CACHE:
-            try:
-                url = "https://github.com/googlefonts/noto-emoji/raw/main/fonts/NotoEmoji-Regular.ttf"
-                urllib.request.urlretrieve(url, "/tmp/NotoEmoji-Regular.ttf")
-                EMOJI_FONT_CACHE = "/tmp/NotoEmoji-Regular.ttf"
-            except Exception:
-                EMOJI_FONT_CACHE = ""
-    return BASE_FONT_CACHE, EMOJI_FONT_CACHE
-
-
-def is_emoji_char(ch):
-    cp = ord(ch)
-    return (0x1F000 <= cp <= 0x1FAFF) or (0x2600 <= cp <= 0x27BF) or (0x2190 <= cp <= 0x21FF)
-
-
-def render_text_via_image(chat_id, text, uid):
-    base_path, emoji_path = find_fonts()
-    if not base_path and not emoji_path:
-        bot.send_message(chat_id, "Не могу отрисовать: на сервере нет шрифтов.")
-        return
-    size = 80
-    base_font = ImageFont.truetype(base_path, size) if base_path else None
-    emoji_font = ImageFont.truetype(emoji_path, size) if emoji_path else None
-
-    dummy = Image.new("L", (10, 10))
-    d = ImageDraw.Draw(dummy)
-
-    chars = []
-    total_w = 0
-    max_h = 0
-    for ch in text:
-        use_emoji = is_emoji_char(ch) and emoji_font is not None
-        f = emoji_font if use_emoji else (base_font or emoji_font)
-        if f is None:
-            continue
+def load_state(uid):
+    if r:
         try:
-            w = int(d.textlength(ch, font=f))
-        except Exception:
-            w = size
-        chars.append((ch, f, w, size))
-        total_w += max(w, 1)
-        max_h = max(max_h, size)
-
-    if not chars or total_w <= 0:
-        bot.send_message(chat_id, "Не смог отрисовать этот текст.")
-        return
-
-    pad = 24
-    img = Image.new("L", (total_w + pad * 2, max_h + pad * 2), 255)
-    draw = ImageDraw.Draw(img)
-    x = pad
-    for ch, f, w, h in chars:
-        draw.text((x, pad), ch, font=f, fill=0)
-        x += max(w, 1)
-
-    art = image_to_ascii(img, get_width(uid), get_invert(uid), get_ramp(uid))
-    send_pre(chat_id, art)
+            raw = r.get(f"state:{uid}")
+            if raw:
+                return json.loads(raw)
+        except Exception as e:
+            print("Redis load error:", e)
+    return STATES.get(uid)
 
 
-def render_text_art(chat_id, text, uid):
-    if not text:
-        return
-
-    latin = transliterate(text)
-    if has_non_ascii(latin):
-        render_text_via_image(chat_id, text, uid)
-        return
-
-    font = get_font(uid)
-    try:
-        art = pyfiglet.Figlet(font=font, width=110).renderText(latin).rstrip()
-    except Exception as e:
-        bot.send_message(chat_id, f"Ошибка шрифта: {e}")
-        return
-
-    if not art.strip():
-        render_text_via_image(chat_id, text, uid)
-        return
-    send_pre(chat_id, art)
+def save_state(uid, st):
+    STATES[uid] = st
+    if r:
+        try:
+            r.set(f"state:{uid}", json.dumps(st, ensure_ascii=False))
+        except Exception as e:
+            print("Redis save error:", e)
 
 
-def image_to_ascii(img, width, invert, ramp_key):
-    ramp = RAMPS.get(ramp_key, RAMPS[DEFAULT_RAMP])
-    img = ImageOps.exif_transpose(img).convert("L")
-    w = max(MIN_WIDTH, min(width, MAX_WIDTH))
-    ow, oh = img.size
-    h = max(5, int(w * oh / ow * 0.5))
-    img = img.resize((w, h), Image.LANCZOS)
-    img = ImageEnhance.Contrast(img).enhance(1.4)
-    if invert:
-        ramp = ramp[::-1]
-    n = len(ramp) - 1
-    data = img.tobytes()
-    return "\n".join(
-        "".join(ramp[p * n // 255] for p in data[y * w:(y + 1) * w])
-        for y in range(h)
+def state(uid):
+    st = load_state(uid)
+    if not st:
+        st = default_state()
+        save_state(uid, st)
+    return st
+
+
+def count_emoji(text):
+    return len(re.findall(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", text))
+
+
+def has_profanity(text):
+    return bool(RU_PROFANITY_RE.search(text))
+
+
+def is_hard(text):
+    t = text.lower()
+    if len(text) > 180:
+        return True
+    if "```" in text:
+        return True
+    if re.search(r"\d+\s*[+\-*/^=]\s*\d+", text):
+        return True
+    for w in HARD_WORDS:
+        if w in t:
+            return True
+    if text.count("?") >= 2:
+        return True
+    return False
+
+
+def update_style(st, text):
+    s = st["style"]
+    n = s["samples"] + 1
+    avg_len = len(text.split())
+    em = count_emoji(text)
+    prof = 1.0 if has_profanity(text) else 0.0
+    letters = [c for c in text if c.isalpha()]
+    caps = (sum(1 for c in letters if c.isupper()) / max(1, len(letters)))
+    alpha = 0.15 if n <= 5 else 0.08
+    s["len"] += (avg_len - s["len"]) * alpha
+    s["emoji"] += (em - s["emoji"]) * alpha
+    s["profanity"] += (prof - s["profanity"]) * alpha
+    s["caps"] += (caps - s["caps"]) * alpha
+    s["samples"] = n
+
+
+def style_hint(st):
+    s = st["style"]
+    if s["samples"] < 4:
+        return "Пока общайся в своей обычной манере."
+    parts = []
+    if s["len"] <= 3:
+        parts.append("собеседник пишет очень коротко — отвечай коротко")
+    elif s["len"] >= 12:
+        parts.append("собеседник пишет длиннее — можешь отвечать развёрнутее")
+    if s["emoji"] >= 1.2:
+        parts.append("часто использует эмодзи — тоже иногда ставь эмодзи")
+    elif s["emoji"] <= 0.1:
+        parts.append("эмодзи почти не использует — не злоупотребляй эмодзи")
+    if s["profanity"] >= 0.25:
+        parts.append("мат в речи — допустим, но не через слово")
+    else:
+        parts.append("мат используй редко")
+    if s["caps"] >= 0.45:
+        parts.append("иногда пишет капсом — можешь подхватить")
+    return "Манера собеседника: " + "; ".join(parts) + "."
+
+
+def relation_hint(st):
+    if st["mood"]["name"] == "offended":
+        return (
+            "Отношение: напряжённое, ты обижен. Можешь назвать его еблан, чудак, дебил, "
+            "но не начинай первым и без угроз."
+        )
+    samples = st["style"]["samples"]
+    if samples >= 50:
+        return (
+            "Отношение: близкий друг. Можешь называть его брат, братан, братишка, родной, "
+            "кореш, дружище, бро — но не через слово, по ситуации."
+        )
+    if samples >= 20:
+        return (
+            "Отношение: дружеское. Иногда можешь называть брат, братан, кореш, "
+            "дружище, бро — без перебора."
+        )
+    return "Отношение: нейтральное. Обращайся по имени или без прозвищ."
+
+
+def mood_block(st):
+    m = st["mood"]
+    if m["name"] != "offended":
+        return (
+            "Настроение: обычное. Если собеседник реально тебя заденет — грубость в твой адрес, "
+            "обесценивание, хамство — ты можешь обидеться. Тогда в конце ответа добавь ровно один маркер "
+            "[[mood:offended]] (бот его вырежет). Просто так не обижайся и не манипулируй обидой."
+        )
+    left = m["turns"]
+    return (
+        f"Настроение: ты сейчас обижен на собеседника (держится ещё примерно {left} ответ(ов)). "
+        "Веди себя холоднее, отвечай короче, можешь прямо сказать, что тебе не понравилось, или съязвить. "
+        "Не извиняйся первым. Если собеседник извинился или разговор пошёл нормально — можешь смягчиться, "
+        "но не сразу. Если снова хамит — обида продлевается. "
+        "Если обида ещё держится — снова добавь в конец [[mood:offended]], если отошёл — [[mood:neutral]]."
     )
 
 
-def handle_image_bytes(chat_id, uid, raw):
-    try:
-        img = Image.open(io.BytesIO(raw))
-        if img.mode not in ("RGB", "L"):
-            img = img.convert("RGBA")
-        art = image_to_ascii(img, get_width(uid), get_invert(uid), get_ramp(uid))
-        send_pre(chat_id, art)
-    except Exception as e:
-        bot.send_message(chat_id, f"Не смог открыть картинку: {e}")
+def notes_block(st):
+    if not st.get("notes"):
+        return ""
+    return "Что ты помнишь о собеседнике: " + "; ".join(st["notes"][-8:]) + "."
+
+
+def build_system(st, aggression):
+    ch = st["character"]
+    callme = st.get("callme") or "собеседник"
+    tone = (
+        "Собеседник сейчас грубит или давит — отвечай резко, можешь огрызнуться, но без угроз и жести."
+        if aggression >= 2 else
+        "Собеседник слегка раздражён — держи тон суше, короче."
+        if aggression == 1 else
+        "Тон собеседника спокойный — держись нормально."
+    )
+    return (
+        f"Ты — {ch['name']}. Характер: {ch['trait']}. Манера речи: {ch['style']}.\n"
+        f"Ты общаешься с человеком по имени {callme}.\n"
+        "Стиль речи: живой человек. Короткие или средние фразы. Разрешён мат, но не через слово. "
+        "Эмодзи — редко. Не говори, что ты ИИ или бот, не упоминай правила и модель. "
+        "Ты можешь спорить и не соглашаться, если считаешь, что собеседник неправ; не извиняйся без причины. "
+        "Твоё отношение зависит от тона собеседника. Ты можешь помогать как обычный ассистент, но сохраняешь характер. "
+        "Не пиши NSFW и не описывай секс, не угрожай. "
+        "Если узнал важное о собеседнике (имя, привычки, важные события) — добавь в конце [[note: факт]]. "
+        f"{tone}\n"
+        f"{style_hint(st)}\n"
+        f"{relation_hint(st)}\n"
+        f"{mood_block(st)}\n"
+        f"{notes_block(st)}"
+    )
+
+
+def _post_openai(url, key, model, payload, extra_headers=None):
+    headers = {"Content-Type": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    if extra_headers:
+        headers.update(extra_headers)
+    return requests.post(
+        url,
+        json={**payload, "model": model},
+        headers=headers,
+        timeout=45,
+    )
+
+
+def build_providers():
+    providers = []
+    if GEMINI_KEY:
+        providers.append({
+            "name": "gemini",
+            "url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "key": GEMINI_KEY,
+            "lite": GEMINI_LITE,
+            "strong": GEMINI_STRONG,
+            "headers": None,
+        })
+    if POLLINATIONS_KEY:
+        providers.append({
+            "name": "pollinations",
+            "url": POLLINATIONS_URL,
+            "key": POLLINATIONS_KEY,
+            "lite": POLLINATIONS_LITE,
+            "strong": POLLINATIONS_STRONG,
+            "headers": {"HTTP-Referer": "https://t.me", "X-Title": "MAHI68"},
+        })
+    if MISTRAL_KEY:
+        providers.append({
+            "name": "mistral",
+            "url": "https://api.mistral.ai/v1/chat/completions",
+            "key": MISTRAL_KEY,
+            "lite": MISTRAL_LITE,
+            "strong": MISTRAL_STRONG,
+            "headers": None,
+        })
+    if GITHUB_KEY:
+        providers.append({
+            "name": "github",
+            "url": "https://models.github.ai/inference/chat/completions",
+            "key": GITHUB_KEY,
+            "lite": GITHUB_LITE,
+            "strong": GITHUB_STRONG,
+            "headers": {"Accept": "application/vnd.github+json"},
+        })
+    return providers
+
+
+def call_llm(messages, hard):
+    payload_base = {
+        "messages": messages,
+        "temperature": 0.95,
+        "max_tokens": 350 if hard else 250,
+    }
+    providers = build_providers()
+    if not providers:
+        return None, "api"
+
+    tiers = ("strong", "lite") if hard else ("lite", "strong")
+    limit_hit = False
+    other_err = False
+
+    for tier in tiers:
+        for p in providers:
+            model = p.get(tier)
+            if not model:
+                continue
+            try:
+                resp = _post_openai(p["url"], p["key"], model, payload_base, p["headers"])
+                if resp.status_code == 200:
+                    data = resp.json()
+                    content = data["choices"][0]["message"]["content"].strip()
+                    print(f"used: {p['name']}/{model} ({tier})")
+                    return content, ""
+                print(f"{p['name']} {tier} error:", resp.status_code, resp.text[:200])
+                if resp.status_code == 429 or resp.status_code >= 500:
+                    limit_hit = True
+                else:
+                    other_err = True
+            except Exception as e:
+                print(f"{p['name']} {tier} exception:", e)
+                other_err = True
+
+    if limit_hit and not other_err:
+        return None, "limit"
+    return None, "api"
+
+
+def ask_ai(uid, text):
+    st = state(uid)
+    aggression = 2 if (has_profanity(text) and len(text) < 80) else (1 if has_profanity(text) else 0)
+    hard = is_hard(text)
+    messages = [{"role": "system", "content": build_system(st, aggression)}]
+    messages += st["history"][-20:]
+    messages.append({"role": "user", "content": text})
+
+    ans, err = call_llm(messages, hard)
+    if ans is None:
+        return None, err
+
+    note_m = NOTE_RE.search(ans)
+    if note_m:
+        note = note_m.group(1).strip()[:120]
+        st["notes"].append(note)
+        st["notes"] = st["notes"][-10:]
+        ans = NOTE_RE.sub("", ans).strip()
+
+    m = MOOD_RE.search(ans)
+    new_mood = m.group(1).lower() if m else None
+    clean = MOOD_RE.sub("", ans).strip()
+
+    mood = st["mood"]
+    apology = bool(APOLOGY_RE.search(text))
+
+    if new_mood == "offended":
+        mood["name"] = "offended"
+        mood["turns"] = MOOD_TURNS_ON_OFFEND
+    elif mood["name"] == "offended":
+        if new_mood == "neutral" or apology:
+            mood["name"] = "neutral"
+            mood["turns"] = 0
+        else:
+            mood["turns"] -= 1
+            if mood["turns"] <= 0:
+                mood["name"] = "neutral"
+                mood["turns"] = 0
+
+    st["history"].append({"role": "user", "content": text})
+    st["history"].append({"role": "assistant", "content": clean})
+    st["history"] = st["history"][-30:]
+    save_state(uid, st)
+    return clean, ""
+
+
+def next_reset_msk_str():
+    now = datetime.now(timezone.utc)
+    times = []
+    if GEMINI_KEY:
+        month = now.month
+        pt_to_utc = 7 if 3 < month < 11 else 8
+        pt_now = now - timedelta(hours=pt_to_utc)
+        next_pt_date = (pt_now + timedelta(days=1)).date()
+        nxt = datetime(next_pt_date.year, next_pt_date.month, next_pt_date.day, tzinfo=timezone.utc) + timedelta(hours=pt_to_utc)
+        times.append(nxt)
+    if POLLINATIONS_KEY:
+        times.append(now + timedelta(hours=24))
+    if MISTRAL_KEY:
+        times.append(now + timedelta(hours=24))
+    if GITHUB_KEY:
+        times.append((now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0))
+    if not times:
+        return ""
+    earliest = min(times)
+    msk = earliest + timedelta(hours=3)
+    now_msk = now + timedelta(hours=3)
+    if msk.date() > now_msk.date():
+        return f"завтра около {msk.strftime('%H:%M')} по МСК"
+    return f"около {msk.strftime('%H:%M')} по МСК"
 
 
 def start_text():
     return (
-        "🎨 <b>Simvol Robot</b>\n\n"
-        "<b>Команды:</b>\n"
-        "/art текст — сделать арт из текста\n"
-        "/font — выбор шрифта\n"
-        "/width — ширина рисунка\n"
-        "/invert — инверсия для фото\n"
-        "/ramp — набор символов для картинок\n"
-        "/reset — вернуть настройки по умолчанию\n\n"
-        f"Бот создан {AUTHOR}"
+        "[MAHI68] — персональный помощник и собеседник в Telegram\n\n"
+        "Команды:\n"
+        "/character — создать своего персонажа\n"
+        "/callme Имя — создать своё имя\n"
+        "/forget — стереть память\n"
+        "/help — справка\n\n"
+        "Напиши любое сообщение чтобы начать 🔥\n\n"
+        f"Создатель: {AUTHOR}"
     )
 
 
 def start_kb():
-    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb = types.InlineKeyboardMarkup(row_width=1)
     kb.add(
-        types.InlineKeyboardButton("🎨 Шрифт", callback_data="menu:font"),
-        types.InlineKeyboardButton("📐 Ширина", callback_data="menu:width"),
-        types.InlineKeyboardButton("🔄 Инверсия", callback_data="menu:invert"),
-        types.InlineKeyboardButton("✳️ Символы", callback_data="menu:ramp"),
-        types.InlineKeyboardButton("♻️ Сбросить настройки", callback_data="menu:reset"),
-        types.InlineKeyboardButton("ℹ️ Помощь", callback_data="menu:help"),
+        types.InlineKeyboardButton("🧑‍🎨 Создать персонажа", callback_data="char"),
+        types.InlineKeyboardButton("✏️ Создать имя", callback_data="callme"),
+        types.InlineKeyboardButton("🗑 Очистить память", callback_data="forget"),
     )
     return kb
 
 
 def help_text():
     return (
-        "ℹ️ <b>Помощь</b>\n\n"
-        "Бот создан для создания ascii арт telegram'а (рисунки, надписи, узоры из букв)\n\n"
-        "• Напишите текст — бот сразу сделает ASCII-арт\n"
-        "• Кинь фото или стикер — бот перерисует в символы\n\n"
-        "Справочник команд:\n"
+        "[MAHI68] — справка\n\n"
         "/start — главное меню\n"
-        "/art текст — сделать арт из текста\n"
-        "/font — выбрать шрифт\n"
-        "/width — ширина рисунка\n"
-        "/invert — инверсия для фото\n"
-        "/ramp — набор символов для картинок\n"
-        "/reset — вернуть настройки по умолчанию\n\n"
-        "Бот создан @prosto_loki"
+        "/character — задать своего персонажа \n"
+        "/callme Имя — создать свое имя\n"
+        "/forget — стереть память \n"
+        "/help — эта справка\n\n"
+        "Напиши любое сообщение— я отвечу в своём характере.\n\n"
+        f"Создатель: {AUTHOR}"
     )
 
 
-def help_kb():
-    kb = types.InlineKeyboardMarkup()
-    kb.add(types.InlineKeyboardButton("⬅️ Назад", callback_data="menu:main"))
-    return kb
-
-
-def font_preview(font_name):
-    try:
-        art = pyfiglet.Figlet(font=font_name, width=110).renderText("Hello").rstrip()
-        if len(art) > 1500:
-            art = art[:1500] + "\n..."
-        return art
-    except Exception:
-        return "Hello"
-
-
-def font_screen_text(uid):
-    f = get_font(uid)
-    art = font_preview(f)
-    return (
-        f"🎨 <b>Шрифт</b>\n"
-        f"Текущий: <code>{html.escape(f)}</code>\n\n"
-        f"Пример на «Hello»:\n"
-        f"<pre>{html.escape(art)}</pre>\n\n"
-        f"Нажми на шрифт, чтобы применить."
-    )
-
-
-def font_kb(uid):
-    current = get_font(uid)
+def traits_kb():
     kb = types.InlineKeyboardMarkup(row_width=2)
-    for i in range(0, len(POPULAR_FONTS), 2):
-        row = []
-        for f in POPULAR_FONTS[i:i + 2]:
-            label = f"✅ {f}" if f == current else f
-            row.append(types.InlineKeyboardButton(label, callback_data=f"font:{f}"))
-        kb.row(*row)
-    kb.add(types.InlineKeyboardButton("⬅️ Назад", callback_data="menu:main"))
+    for i, t in enumerate(TRAITS):
+        kb.add(types.InlineKeyboardButton(t, callback_data=f"ct:{i}"))
     return kb
 
 
-def width_screen_text(uid):
-    w = get_width(uid)
-    return (
-        f"📐 <b>Ширина рисунка</b>\n"
-        f"Сейчас: <b>{w}</b>\n"
-        f"Минимум: {MIN_WIDTH}, максимум: {MAX_WIDTH}\n\n"
-        f"Чтобы изменить, напишите <code>/width число</code>\n"
-        f"Например: <code>/width 90</code>"
-    )
-
-
-def width_kb():
-    kb = types.InlineKeyboardMarkup(row_width=4)
-    kb.row(
-        types.InlineKeyboardButton("-20", callback_data="wadd:-20"),
-        types.InlineKeyboardButton("-10", callback_data="wadd:-10"),
-        types.InlineKeyboardButton("+10", callback_data="wadd:10"),
-        types.InlineKeyboardButton("+20", callback_data="wadd:20"),
-    )
-    kb.row(
-        types.InlineKeyboardButton("50", callback_data="wset:50"),
-        types.InlineKeyboardButton("65", callback_data="wset:65"),
-        types.InlineKeyboardButton("80", callback_data="wset:80"),
-        types.InlineKeyboardButton("100", callback_data="wset:100"),
-        types.InlineKeyboardButton("120", callback_data="wset:120"),
-    )
-    kb.add(types.InlineKeyboardButton("⬅️ Назад", callback_data="menu:main"))
-    return kb
-
-
-def invert_screen_text(uid):
-    state = "вкл" if get_invert(uid) else "выкл"
-    return f"🔄 Инверсия для фото: <b>{state}</b>"
-
-
-def invert_kb():
-    kb = types.InlineKeyboardMarkup()
-    kb.row(
-        types.InlineKeyboardButton("🔄 Переключить", callback_data="inv:toggle"),
-        types.InlineKeyboardButton("⬅️ Назад", callback_data="menu:main"),
-    )
-    return kb
-
-
-def ramp_screen_text(uid):
-    current = get_ramp(uid)
-    return (
-        f"✳️ <b>Набор символов</b>\n"
-        f"Сейчас: <b>{current}</b>\n\n"
-        f"Чем темнее участок фото, тем плотнее символ.\n"
-        f"Выбери, чем рисовать картинки."
-    )
-
-
-def ramp_kb(uid):
-    current = get_ramp(uid)
+def styles_kb():
     kb = types.InlineKeyboardMarkup(row_width=2)
-    items = list(RAMPS.keys())
-    for i in range(0, len(items), 2):
-        row = []
-        for k in items[i:i + 2]:
-            label = f"✅ {k}" if k == current else k
-            row.append(types.InlineKeyboardButton(label, callback_data=f"ramp:{k}"))
-        kb.row(*row)
-    kb.add(types.InlineKeyboardButton("⬅️ Назад", callback_data="menu:main"))
+    for i, s in enumerate(STYLES):
+        kb.add(types.InlineKeyboardButton(s, callback_data=f"cs:{i}"))
     return kb
 
 
-def reset_screen_text():
-    return (
-        "♻️ <b>Вернуть настройки по умолчанию?</b>\n"
-        "Шрифт <code>slant</code>, ширина <code>65</code>, набор <code>classic</code>, инверсия выкл."
-    )
-
-
-def reset_kb():
-    kb = types.InlineKeyboardMarkup()
+def forget_kb():
+    kb = types.InlineKeyboardMarkup(row_width=2)
     kb.row(
-        types.InlineKeyboardButton("♻️ Да", callback_data="reset:yes"),
-        types.InlineKeyboardButton("⬅️ Назад", callback_data="menu:main"),
+        types.InlineKeyboardButton("🗑 Да, стереть", callback_data="fy"),
+        types.InlineKeyboardButton("⬅️ Отмена", callback_data="fn"),
     )
     return kb
-
-
-def edit_or_send(call, text, kb=None):
-    try:
-        bot.edit_message_text(
-            text,
-            call.message.chat.id,
-            call.message.message_id,
-            parse_mode="HTML",
-            reply_markup=kb,
-            disable_web_page_preview=True
-        )
-    except Exception:
-        pass
 
 
 def setup_commands():
     try:
         bot.set_my_commands([
             types.BotCommand("start", "Главное меню"),
-            types.BotCommand("art", "Арт из текста"),
-            types.BotCommand("font", "Выбрать шрифт"),
-            types.BotCommand("width", "Ширина рисунка"),
-            types.BotCommand("invert", "Инверсия для фото"),
-            types.BotCommand("ramp", "Набор символов"),
-            types.BotCommand("reset", "Сброс настроек"),
-            types.BotCommand("help", "Помощь"),
+            types.BotCommand("character", "Создать персонажа"),
+            types.BotCommand("callme", "Создать своё имя"),
+            types.BotCommand("forget", "Стереть память"),
+            types.BotCommand("help", "Справка"),
         ])
     except Exception as e:
         print("commands error:", e)
@@ -415,10 +479,7 @@ def setup_commands():
 
 @bot.message_handler(commands=["start"])
 def cmd_start(m):
-    msg = bot.send_message(
-        m.chat.id, start_text(), parse_mode="HTML",
-        reply_markup=start_kb(), disable_web_page_preview=True
-    )
+    msg = bot.send_message(m.chat.id, start_text(), reply_markup=start_kb())
     try:
         bot.pin_chat_message(m.chat.id, msg.message_id, disable_notification=True)
     except Exception:
@@ -431,198 +492,184 @@ def cmd_start(m):
 
 @bot.message_handler(commands=["help"])
 def cmd_help(m):
-    bot.send_message(
-        m.chat.id, help_text(), parse_mode="HTML",
-        reply_markup=help_kb(), disable_web_page_preview=True
-    )
+    bot.send_message(m.chat.id, help_text())
 
 
-@bot.message_handler(commands=["font"])
-def cmd_font(m):
-    args = m.text.split(maxsplit=1)
-    if len(args) == 1:
-        bot.send_message(
-            m.chat.id, font_screen_text(m.from_user.id),
-            parse_mode="HTML", reply_markup=font_kb(m.from_user.id)
-        )
-        return
-    f = args[1].strip().lower()
-    if f not in ALL_FONTS:
-        bot.send_message(m.chat.id, "Такого шрифта нет. Выбери из /font.")
-        return
-    user_font[m.from_user.id] = f
-    bot.send_message(m.chat.id, f"Шрифт установлен: <code>{f}</code>", parse_mode="HTML")
-
-
-@bot.message_handler(commands=["width"])
-def cmd_width(m):
+@bot.message_handler(commands=["character"])
+def cmd_character(m):
     uid = m.from_user.id
+    AWAIT[uid] = "char_name"
+    bot.send_message(m.chat.id, "Напиши имя персонажа.")
+
+
+@bot.message_handler(commands=["callme"])
+def cmd_callme(m):
     args = m.text.split(maxsplit=1)
-    if len(args) == 1:
-        bot.send_message(
-            m.chat.id, width_screen_text(uid),
-            parse_mode="HTML", reply_markup=width_kb()
-        )
-        return
-    arg = args[1].strip()
-    if not arg.isdigit():
-        bot.send_message(m.chat.id, "Нужно число. Пример: /width 90")
-        return
-    w = int(arg)
-    if w < MIN_WIDTH:
-        bot.send_message(m.chat.id, f"Минимальная ширина: {MIN_WIDTH}")
-        return
-    if w > MAX_WIDTH:
-        bot.send_message(m.chat.id, f"Максимальная ширина: {MAX_WIDTH}")
-        return
-    user_width[uid] = w
-    bot.send_message(m.chat.id, f"Ширина установлена: <b>{w}</b>", parse_mode="HTML")
-
-
-@bot.message_handler(commands=["invert"])
-def cmd_invert(m):
     uid = m.from_user.id
-    user_invert[uid] = not get_invert(uid)
-    bot.send_message(m.chat.id, invert_screen_text(uid), parse_mode="HTML")
-
-
-@bot.message_handler(commands=["ramp"])
-def cmd_ramp(m):
-    uid = m.from_user.id
-    bot.send_message(
-        m.chat.id, ramp_screen_text(uid),
-        parse_mode="HTML", reply_markup=ramp_kb(uid)
-    )
-
-
-@bot.message_handler(commands=["reset"])
-def cmd_reset(m):
-    bot.send_message(
-        m.chat.id, reset_screen_text(),
-        parse_mode="HTML", reply_markup=reset_kb()
-    )
-
-
-@bot.message_handler(commands=["art"])
-def cmd_art(m):
-    args = m.text.split(maxsplit=1)
     if len(args) < 2:
-        bot.send_message(m.chat.id, 'Введите /art "текст"\nНапример: /art привет')
+        AWAIT[uid] = "callme"
+        bot.send_message(m.chat.id, "Напиши, как к тебе обращаться.")
         return
-    render_text_art(m.chat.id, args[1], m.from_user.id)
+    st = state(uid)
+    st["callme"] = args[1].strip()[:40]
+    save_state(uid, st)
+    bot.send_message(m.chat.id, "Имя установлено.")
 
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("menu:"))
-def cb_menu(call):
-    what = call.data.split(":", 1)[1]
-    uid = call.from_user.id
-    if what == "main":
-        edit_or_send(call, start_text(), start_kb())
-    elif what == "font":
-        edit_or_send(call, font_screen_text(uid), font_kb(uid))
-    elif what == "width":
-        edit_or_send(call, width_screen_text(uid), width_kb())
-    elif what == "invert":
-        edit_or_send(call, invert_screen_text(uid), invert_kb())
-    elif what == "ramp":
-        edit_or_send(call, ramp_screen_text(uid), ramp_kb(uid))
-    elif what == "reset":
-        edit_or_send(call, reset_screen_text(), reset_kb())
-    elif what == "help":
-        edit_or_send(call, help_text(), help_kb())
+@bot.message_handler(commands=["forget"])
+def cmd_forget(m):
+    bot.send_message(
+        m.chat.id,
+        "Вы точно хотите стереть память? Все данные будут стёрты, я забуду имя, историю сообщений и другое.",
+        reply_markup=forget_kb(),
+    )
+
+
+@bot.callback_query_handler(func=lambda c: c.data == "char")
+def cb_char(call):
+    AWAIT[call.from_user.id] = "char_name"
+    bot.send_message(call.message.chat.id, "Напиши имя персонажа.")
     bot.answer_callback_query(call.id)
 
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("font:"))
-def cb_font(call):
-    f = call.data.split(":", 1)[1]
-    uid = call.from_user.id
-    if f in ALL_FONTS:
-        user_font[uid] = f
-        edit_or_send(call, font_screen_text(uid), font_kb(uid))
+@bot.callback_query_handler(func=lambda c: c.data == "callme")
+def cb_callme(call):
+    AWAIT[call.from_user.id] = "callme"
+    bot.send_message(call.message.chat.id, "Напиши, как к тебе обращаться.")
     bot.answer_callback_query(call.id)
 
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("wadd:") or c.data.startswith("wset:"))
-def cb_width(call):
-    uid = call.from_user.id
-    kind, val = call.data.split(":", 1)
-    val = int(val)
-    cur = get_width(uid)
-    new_w = cur + val if kind == "wadd" else val
-    new_w = max(MIN_WIDTH, min(new_w, MAX_WIDTH))
-    user_width[uid] = new_w
-    edit_or_send(call, width_screen_text(uid), width_kb())
-    bot.answer_callback_query(call.id, f"Ширина: {new_w}")
-
-
-@bot.callback_query_handler(func=lambda c: c.data == "inv:toggle")
-def cb_invert(call):
-    uid = call.from_user.id
-    user_invert[uid] = not get_invert(uid)
-    edit_or_send(call, invert_screen_text(uid), invert_kb())
+@bot.callback_query_handler(func=lambda c: c.data == "forget")
+def cb_forget(call):
+    bot.send_message(
+        call.message.chat.id,
+        "Вы точно хотите стереть память? Все данные будут стёрты, я забуду имя, историю сообщений и другое.",
+        reply_markup=forget_kb(),
+    )
     bot.answer_callback_query(call.id)
 
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("ramp:"))
-def cb_ramp(call):
-    k = call.data.split(":", 1)[1]
+@bot.callback_query_handler(func=lambda c: c.data.startswith("ct:"))
+def cb_trait(call):
+    idx = int(call.data.split(":")[1])
     uid = call.from_user.id
-    if k in RAMPS:
-        user_ramp[uid] = k
-        edit_or_send(call, ramp_screen_text(uid), ramp_kb(uid))
+    b = BUILD.get(uid)
+    if not b:
+        bot.answer_callback_query(call.id, "Сначала напиши имя персонажа.")
+        return
+    b["trait"] = TRAITS[idx]
+    bot.edit_message_text(
+        f"Персонаж: {b['name']}\nХарактер: {b['trait']}\n\nВыбери манеру речи:",
+        call.message.chat.id,
+        call.message.message_id,
+        reply_markup=styles_kb(),
+    )
     bot.answer_callback_query(call.id)
 
 
-@bot.callback_query_handler(func=lambda c: c.data == "reset:yes")
-def cb_reset(call):
+@bot.callback_query_handler(func=lambda c: c.data.startswith("cs:"))
+def cb_style(call):
+    idx = int(call.data.split(":")[1])
     uid = call.from_user.id
-    user_font.pop(uid, None)
-    user_width.pop(uid, None)
-    user_invert.pop(uid, None)
-    user_ramp.pop(uid, None)
-    edit_or_send(call, "♻️ Настройки сброшены.\n\n" + start_text(), start_kb())
+    b = BUILD.pop(uid, None)
+    if not b:
+        bot.answer_callback_query(call.id, "Сначала создай персонажа заново.")
+        return
+    b["style"] = STYLES[idx]
+    st = state(uid)
+    st["character"] = {"name": b["name"], "trait": b["trait"], "style": b["style"]}
+    st["history"] = []
+    save_state(uid, st)
+    bot.edit_message_text("Персонаж создан.", call.message.chat.id, call.message.message_id)
     bot.answer_callback_query(call.id)
 
 
-@bot.message_handler(content_types=["photo"])
-def photo_handler(m):
-    fi = bot.get_file(m.photo[-1].file_id)
-    handle_image_bytes(m.chat.id, m.from_user.id, bot.download_file(fi.file_path))
+@bot.callback_query_handler(func=lambda c: c.data == "fy")
+def cb_forget_yes(call):
+    uid = call.from_user.id
+    if r:
+        try:
+            r.delete(f"state:{uid}")
+        except Exception:
+            pass
+    STATES.pop(uid, None)
+    AWAIT.pop(uid, None)
+    BUILD.pop(uid, None)
+    bot.edit_message_text(
+        "Всё, я тебя не знаю. Начнём с чистого листа.",
+        call.message.chat.id,
+        call.message.message_id,
+    )
+    bot.answer_callback_query(call.id)
 
 
-@bot.message_handler(content_types=["document"])
-def doc_handler(m):
-    if m.document and (m.document.mime_type or "").startswith("image/"):
-        fi = bot.get_file(m.document.file_id)
-        handle_image_bytes(m.chat.id, m.from_user.id, bot.download_file(fi.file_path))
-    else:
-        bot.send_message(m.chat.id, "Кинь картинку как фото или файлом-изображением.")
+@bot.callback_query_handler(func=lambda c: c.data == "fn")
+def cb_forget_no(call):
+    bot.edit_message_text("Ок, ничего не трогаю.", call.message.chat.id, call.message.message_id)
+    bot.answer_callback_query(call.id)
+
+
+@bot.message_handler(content_types=["photo", "document", "video", "audio", "voice"])
+def media_handler(m):
+    bot.send_message(m.chat.id, "Картинки и файлы я пока не вижу. Опиши словами.")
 
 
 @bot.message_handler(content_types=["sticker"])
 def sticker_handler(m):
-    st = m.sticker
-    file_id = None
-    if not st.is_animated and not st.is_video:
-        file_id = st.file_id
-    elif getattr(st, "thumbnail", None):
-        file_id = st.thumbnail.file_id
-    if not file_id:
-        bot.send_message(m.chat.id, "Этот стикер не могу обработать. Кинь обычный.")
-        return
-    fi = bot.get_file(file_id)
-    handle_image_bytes(m.chat.id, m.from_user.id, bot.download_file(fi.file_path))
+    bot.send_message(m.chat.id, "Стикеры не читаю, напиши текстом.")
 
 
 @bot.message_handler(func=lambda m: bool(m.text) and not m.text.startswith("/"))
 def on_text(m):
-    render_text_art(m.chat.id, m.text, m.from_user.id)
+    uid = m.from_user.id
+    text = m.text.strip()
+    if not text:
+        return
+
+    mode = AWAIT.pop(uid, None)
+    if mode == "callme":
+        st = state(uid)
+        st["callme"] = text[:40]
+        save_state(uid, st)
+        bot.send_message(m.chat.id, "Имя установлено.")
+        return
+
+    if mode == "char_name":
+        name = text[:30] or "Персонаж"
+        BUILD[uid] = {"name": name}
+        bot.send_message(m.chat.id, "Выбери характер:", reply_markup=traits_kb())
+        return
+
+    st = state(uid)
+    update_style(st, text)
+    save_state(uid, st)
+
+    ans, err = ask_ai(uid, text)
+    if ans is None:
+        if err == "limit":
+            t = next_reset_msk_str()
+            if t:
+                bot.send_message(
+                    m.chat.id,
+                    f"Всё, брат, лимиты на сегодня выжаты. Вернусь {t}. Напиши позже, я отвечу.",
+                )
+            else:
+                bot.send_message(
+                    m.chat.id,
+                    "Всё, брат, лимиты на сегодня выжаты. Напиши позже, я отвечу.",
+                )
+        else:
+            bot.send_message(m.chat.id, "Связь отвалилась. Попробуй через минуту.")
+        return
+
+    if not ans:
+        ans = "Хм."
+    bot.send_message(m.chat.id, ans[:4096])
 
 
 @app.route("/", methods=["GET"])
 def home():
-    return "Simvol Robot is alive"
+    return "MAHI68 is alive"
 
 
 @app.route("/webhook", methods=["POST"])

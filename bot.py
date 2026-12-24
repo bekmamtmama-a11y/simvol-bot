@@ -13,11 +13,11 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_LITE = [m.strip() for m in os.getenv(
     "GEMINI_MODELS_LITE",
-    "gemini-2.5-flash-lite,gemini-2.0-flash-lite,gemini-2.0-flash"
+    "gemini-3.8-flash"
 ).split(",") if m.strip()]
 GEMINI_STRONG = [m.strip() for m in os.getenv(
     "GEMINI_MODELS_STRONG",
-    "gemini-2.5-flash,gemini-2.5-pro,gemini-2.0-flash"
+    "gemini-3.8-flash"
 ).split(",") if m.strip()]
 
 POLLINATIONS_KEY = os.getenv("POLLINATIONS_API_KEY", "")

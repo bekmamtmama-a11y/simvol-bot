@@ -11,18 +11,34 @@ from flask import Flask, request
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 
+DEEPSEEK_KEY = os.getenv("DEEPSEEK_API_KEY", "")
+DEEPSEEK_URL = os.getenv("DEEPSEEK_URL", "https://ai-gateway.vercel.sh/v1/chat/completions")
+DEEPSEEK_LITE = [m.strip() for m in os.getenv(
+    "DEEPSEEK_MODELS_LITE", "deepseek/deepseek-v4.1-flash"
+).split(",") if m.strip()]
+DEEPSEEK_STRONG = [m.strip() for m in os.getenv(
+    "DEEPSEEK_MODELS_STRONG", "deepseek/deepseek-v4.1-flash"
+).split(",") if m.strip()]
+
+DEEPSEEK2_KEY = os.getenv("DEEPSEEK2_API_KEY", "")
+DEEPSEEK2_URL = os.getenv("DEEPSEEK2_URL", "https://api.orcarouter.ai/v1/chat/completions")
+DEEPSEEK2_LITE = [m.strip() for m in os.getenv(
+    "DEEPSEEK2_MODELS_LITE", "orcarouter/auto"
+).split(",") if m.strip()]
+DEEPSEEK2_STRONG = [m.strip() for m in os.getenv(
+    "DEEPSEEK2_MODELS_STRONG", "orcarouter/auto"
+).split(",") if m.strip()]
+
 GEMINI_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_LITE = [m.strip() for m in os.getenv(
-    "GEMINI_MODELS_LITE",
-    "gemini-3.8-flash"
+    "GEMINI_MODELS_LITE", "gemini-3.8-flash"
 ).split(",") if m.strip()]
 GEMINI_STRONG = [m.strip() for m in os.getenv(
-    "GEMINI_MODELS_STRONG",
-    "gemini-3.8-flash"
+    "GEMINI_MODELS_STRONG", "gemini-3.8-flash"
 ).split(",") if m.strip()]
 
 POLLINATIONS_KEY = os.getenv("POLLINATIONS_API_KEY", "")
-POLLINATIONS_URL = os.getenv("POLLINATIONS_URL", "https://text.pollinations.ai/openai")
+POLLINATIONS_URL = os.getenv("POLLINATIONS_URL", "https://gen.pollinations.ai/v1/chat/completions")
 POLLINATIONS_LITE = [m.strip() for m in os.getenv(
     "POLLINATIONS_MODELS_LITE", "openai-fast"
 ).split(",") if m.strip()]
@@ -45,17 +61,6 @@ GITHUB_LITE = [m.strip() for m in os.getenv(
 GITHUB_STRONG = [m.strip() for m in os.getenv(
     "GITHUB_MODELS_STRONG", "gpt-4o"
 ).split(",") if m.strip()]
-
-DEEPSEEK2_KEY = os.getenv("DEEPSEEK2_API_KEY", "")
-DEEPSEEK2_URL = os.getenv("DEEPSEEK2_URL", "")
-DEEPSEEK2_LITE = [m.strip() for m in os.getenv(
-    "DEEPSEEK2_MODELS_LITE", "orcarouter/auto"
-).split(",") if m.strip()]
-DEEPSEEK2_STRONG = [m.strip() for m in os.getenv(
-    "DEEPSEEK2_MODELS_STRONG", "orcarouter/auto"
-).split(",") if m.strip()]
-
-PROVIDER_PREFER = [m.strip().lower() for m in os.getenv("PROVIDER_PREFER", "").split(",") if m.strip()]
 
 REDIS_URL = os.getenv("REDIS_URL", "")
 AUTHOR = "@prosto_loki"
@@ -285,36 +290,33 @@ def _post_openai(url, key, model, payload, extra_headers=None):
 
 def build_providers():
     providers = []
-
-    providers.append({
-        "name": "pollinations",
-        "url": POLLINATIONS_URL,
-        "key": POLLINATIONS_KEY,
-        "lite": POLLINATIONS_LITE,
-        "strong": POLLINATIONS_STRONG,
-        "headers": {"HTTP-Referer": "https://t.me", "X-Title": "MAHI68"},
-    })
-
-    if DEEPSEEK2_KEY and DEEPSEEK2_URL:
+    if DEEPSEEK_KEY:
         providers.append({
-            "name": "deepseek2",
+            "name": "deepseek-vercel",
+            "url": DEEPSEEK_URL,
+            "key": DEEPSEEK_KEY,
+            "lite": DEEPSEEK_LITE,
+            "strong": DEEPSEEK_STRONG,
+            "headers": None,
+        })
+    if DEEPSEEK2_KEY:
+        providers.append({
+            "name": "deepseek-orca",
             "url": DEEPSEEK2_URL,
             "key": DEEPSEEK2_KEY,
             "lite": DEEPSEEK2_LITE,
             "strong": DEEPSEEK2_STRONG,
             "headers": None,
         })
-
-    if GEMINI_KEY:
+    if POLLINATIONS_KEY:
         providers.append({
-            "name": "gemini",
-            "url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-            "key": GEMINI_KEY,
-            "lite": GEMINI_LITE,
-            "strong": GEMINI_STRONG,
-            "headers": None,
+            "name": "pollinations",
+            "url": POLLINATIONS_URL,
+            "key": POLLINATIONS_KEY,
+            "lite": POLLINATIONS_LITE,
+            "strong": POLLINATIONS_STRONG,
+            "headers": {"HTTP-Referer": "https://t.me", "X-Title": "MAHI68"},
         })
-
     if MISTRAL_KEY:
         providers.append({
             "name": "mistral",
@@ -324,7 +326,6 @@ def build_providers():
             "strong": MISTRAL_STRONG,
             "headers": None,
         })
-
     if GITHUB_KEY:
         providers.append({
             "name": "github",
@@ -334,12 +335,15 @@ def build_providers():
             "strong": GITHUB_STRONG,
             "headers": {"Accept": "application/vnd.github+json"},
         })
-
-    if PROVIDER_PREFER:
-        providers.sort(
-            key=lambda p: PROVIDER_PREFER.index(p["name"]) if p["name"] in PROVIDER_PREFER else len(PROVIDER_PREFER)
-        )
-
+    if GEMINI_KEY:
+        providers.append({
+            "name": "gemini",
+            "url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "key": GEMINI_KEY,
+            "lite": GEMINI_LITE,
+            "strong": GEMINI_STRONG,
+            "headers": None,
+        })
     return providers
 
 
@@ -369,17 +373,12 @@ def call_llm(messages, hard, uid=None):
                     try:
                         resp = _post_openai(p["url"], p["key"], model, payload_base, p["headers"])
                         if resp.status_code == 200:
-                            try:
-                                data = resp.json()
-                                content = data["choices"][0]["message"]["content"].strip()
-                            except Exception:
-                                content = resp.text.strip()
+                            data = resp.json()
+                            content = data["choices"][0]["message"]["content"].strip()
                             print(f"used: {p['name']}/{model} ({tier})")
                             if uid is not None:
                                 LAST_ERROR[uid] = f"OK: {p['name']}/{model} ({tier})"
-                            if content:
-                                return content, ""
-                            break
+                            return content, ""
                         body = resp.text[:300]
                         print(f"{p['name']} {model} error ({attempt + 1}/2):", resp.status_code, body)
                         last_msg = f"{p['name']} {model} → HTTP {resp.status_code}: {body}"
@@ -392,7 +391,7 @@ def call_llm(messages, hard, uid=None):
                         if resp.status_code >= 500:
                             server_err = True
                             if attempt == 0:
-                                time.sleep(1.2)
+                                time.sleep(1.0)
                                 continue
                             break
                         other_err = True
@@ -472,14 +471,18 @@ def next_reset_msk_str():
         next_pt_date = (pt_now + timedelta(days=1)).date()
         nxt = datetime(next_pt_date.year, next_pt_date.month, next_pt_date.day, tzinfo=timezone.utc) + timedelta(hours=pt_to_utc)
         times.append(nxt)
+    if DEEPSEEK_KEY:
+        times.append(now + timedelta(hours=24))
     if DEEPSEEK2_KEY:
+        times.append((now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0))
+    if POLLINATIONS_KEY:
         times.append(now + timedelta(hours=24))
     if MISTRAL_KEY:
         times.append(now + timedelta(hours=24))
     if GITHUB_KEY:
         times.append((now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0))
     if not times:
-        times.append(now + timedelta(hours=1))
+        return ""
     earliest = min(times)
     msk = earliest + timedelta(hours=3)
     now_msk = now + timedelta(hours=3)
@@ -519,7 +522,6 @@ def help_text():
         "/callme Имя — создать свое имя\n"
         "/forget — стереть память \n"
         "/help — эта справка\n"
-        "/test — проверить провайдеров\n"
         "/debug — последняя ошибка API\n\n"
         "Напиши любое сообщение— я отвечу в своём характере.\n\n"
         f"Создатель: {AUTHOR}"
@@ -557,7 +559,6 @@ def setup_commands():
             types.BotCommand("callme", "Создать своё имя"),
             types.BotCommand("forget", "Стереть память"),
             types.BotCommand("help", "Справка"),
-            types.BotCommand("test", "Проверить провайдеров"),
             types.BotCommand("debug", "Последняя ошибка API"),
         ])
     except Exception as e:
@@ -592,32 +593,6 @@ def cmd_debug(m):
         f"<code>{html.escape(err)}</code>",
         parse_mode="HTML",
     )
-
-
-@bot.message_handler(commands=["test"])
-def cmd_test(m):
-    uid = m.from_user.id
-    providers = build_providers()
-    lines = []
-    for p in providers:
-        tier = p.get("lite") or p.get("strong") or []
-        if not tier:
-            lines.append(f"• {p['name']}: нет моделей")
-            continue
-        model = tier[0]
-        try:
-            resp = _post_openai(
-                p["url"], p["key"], model,
-                {"messages": [{"role": "user", "content": "ping"}], "max_tokens": 5},
-                p.get("headers"),
-            )
-            if resp.status_code == 200:
-                lines.append(f"• {p['name']}/{model}: OK")
-            else:
-                lines.append(f"• {p['name']}/{model}: HTTP {resp.status_code} {resp.text[:80]}")
-        except Exception as e:
-            lines.append(f"• {p['name']}/{model}: ERR {e}")
-    bot.send_message(m.chat.id, "\n".join(lines)[:4096])
 
 
 @bot.message_handler(commands=["character"])
@@ -787,7 +762,7 @@ def on_text(m):
         elif err == "server":
             bot.send_message(
                 m.chat.id,
-                "Сервера провайдеров сейчас перегружены. Это временно — попробуй через минуту.",
+                "Сервера сейчас перегружены. Это временно — попробуй через минуту.",
             )
         else:
             bot.send_message(
